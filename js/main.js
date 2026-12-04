@@ -36,7 +36,11 @@
     lastMask = m;
     if (m.phase === "lobby") {
       go(mode === "guest" ? "waiting" : "lobby");
-      global.UI.lobby(mode, { players: m.players, code: global.Net.code });
+      global.UI.lobby(mode, {
+        players: m.players,
+        code: global.Net.code,
+        me: typeof m.me === "number" ? m.me : 0
+      });
     } else {
       go("game");
       // semeia a transição: primeiro render da mesa parte de um estado de lobbi
@@ -52,7 +56,7 @@
 
   Game.emit = () => renderFlow(Game.mask(Game.mySeat));
   // motor recusou uma ação (fora de vez / carta inválida) — avisa o jogador
-  Game.onReject = () => global.Sfx.invalid();
+  Game.onReject = seat => { if (seat === Game.mySeat) global.Sfx.invalid(); };
 
   /* ---------- sair pro cobertor ---------- */
   function leaveToCover(msg) {
@@ -76,6 +80,8 @@
   /* ---------- nome (fonte única: capa + perfil) ---------- */
   const inName = $("in-name");
   const cleanName = v => String(v || "").replace(/[<>]/g, "").trim().slice(0, 14);
+  const escHtml = v => String(v == null ? "" : v).replace(/[&<>"]/g, ch =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
   function playerName() {
     const perfil = $("in-profile-name");
     const n = cleanName(inName.value) || cleanName(perfil && perfil.value) || "Jogador";
@@ -93,115 +99,143 @@
   inName.addEventListener("change", () => playerName());
 
   /* ---------- perfil ---------- */
-  const profWins = Number(localStorage.getItem("uno_wins") || 0);
-  const profGames = Number(localStorage.getItem("uno_games") || 0);
-  const profAvatar = localStorage.getItem("uno_avatar") || "av-red";
-  const profName = localStorage.getItem("uno_profile_name") || localStorage.getItem("uno_name") || "";
-
-  $("profile-wins").textContent = profWins;
-  $("profile-games").textContent = profGames;
-  document.querySelectorAll(".avatar-btn").forEach(b => {
-    b.classList.toggle("selected", b.dataset.avatar === profAvatar);
-  });
-  $("in-profile-name").value = profName;
+  const PROFILE_AVS = ["av-red", "av-yellow", "av-green", "av-blue"];
+  const profileAvatar = () => {
+    const saved = localStorage.getItem("uno_avatar");
+    return PROFILE_AVS.includes(saved) ? saved : "av-red";
+  };
+  function refreshProfileScreen() {
+    const name = localStorage.getItem("uno_profile_name") || localStorage.getItem("uno_name") || "";
+    $("in-profile-name").value = name;
+    $("profile-wins").textContent = Number(localStorage.getItem("uno_wins")) || 0;
+    $("profile-games").textContent = Number(localStorage.getItem("uno_games")) || 0;
+    const av = profileAvatar();
+    document.querySelectorAll(".avatar-btn").forEach(b => {
+      b.classList.toggle("selected", b.dataset.avatar === av);
+    });
+  }
+  refreshProfileScreen();
 
   $("bt-profile-save").addEventListener("click", () => {
     const name = cleanName($("in-profile-name").value) || "Jogador";
-    const avatar = document.querySelector(".avatar-btn.selected")?.dataset.avatar || "av-red";
+    const avatar = document.querySelector(".avatar-btn.selected")?.dataset.avatar;
     localStorage.setItem("uno_profile_name", name);
     localStorage.setItem("uno_name", name);
+    if (PROFILE_AVS.includes(avatar)) localStorage.setItem("uno_avatar", avatar);
     inName.value = name;
-    localStorage.setItem("uno_avatar", avatar);
-    localStorage.setItem("uno_wins", Number($("profile-wins").textContent));
-    localStorage.setItem("uno_games", Number($("profile-games").textContent));
-    global.UI.toast("perfil salvo: " + name + " (" + avatar + ")");
+    global.UI.toast("perfil salvo: " + name);
   });
 
   document.querySelectorAll(".avatar-btn").forEach(b => {
     b.addEventListener("click", () => {
+      global.Sfx.button();
       document.querySelectorAll(".avatar-btn").forEach(x => x.classList.remove("selected"));
       b.classList.add("selected");
     });
   });
 
-  function loadProfile() {
-    if (profName) {
-      $("in-name").value = profName;
-      document.querySelectorAll("#my-avatar")[0].className = "avatar " + profAvatar;
-    }
+  function openProfile() {
+    global.Sfx.button();
+    refreshProfileScreen();
+    go("profile");
   }
+  $("bt-profile-cover").addEventListener("click", openProfile);
+  $("bt-profile-back").addEventListener("click", () => { global.Sfx.button(); go("cover"); });
 
   /* ---------- amigos ---------- */
-  // carregar/ salvar amigos no localStorage
+  // carregar/salvar amigos no localStorage (com reparo de dados antigos/corrompidos)
   const FRIENDS_KEY = "uno_friends";
+  const FRIEND_AVS = ["av-red", "av-yellow", "av-green", "av-blue"];
+  const isRoomCode = v => /^[A-Z0-9]{6}$/.test(String(v || "").toUpperCase());
+
   function loadFriends() {
-    const raw = localStorage.getItem(FRIENDS_KEY);
-    return raw ? JSON.parse(raw) : [];
+    let raw;
+    try { raw = JSON.parse(localStorage.getItem(FRIENDS_KEY) || "[]"); } catch (_) { raw = []; }
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const f of raw) {
+      if (!f || typeof f !== "object") continue;
+      const name = String(f.name || "").replace(/[<>]/g, "").trim().slice(0, 14) || "Amigo";
+      const code = isRoomCode(f.code) ? String(f.code).toUpperCase() : null;
+      const avatar = FRIEND_AVS.includes(f.avatar) ? f.avatar : FRIEND_AVS[out.length % 4];
+      out.push({ code, name, avatar, online: !!f.online, added: Number(f.added) || Date.now() });
+    }
+    return out;
   }
   function saveFriends(friends) {
-    localStorage.setItem(FRIENDS_KEY, JSON.stringify(friends));
+    try { localStorage.setItem(FRIENDS_KEY, JSON.stringify(friends)); } catch (_) {}
     renderFriendsList(friends);
   }
-  // adicionar amigo (pelo código da sala ou nome)
+  // adicionar amigo por código de sala (com botão entrar) ou apenas por nome
   function addFriend(codeOrName, customName) {
     const friends = loadFriends();
-    // verifica se já existe
-    const exists = friends.find(f => f.code === codeOrName);
-    if (exists) { global.UI.toast("já está na sua lista de amigos"); return; }
-    // código tem que ter 6 chars; se for nome, vamos atribuir um code sintético
-    const code = /^[A-Z0-9]{6}$/.test(codeOrName) ? codeOrName : "FRIE" + Math.random().toString(36).slice(2, 8).toUpperCase();
-    const name = customName || (codeOrName || "Amigo").slice(0, 14);
-    friends.push({ code, name, online: false, avatar: avatars[Math.floor(Math.random() * avatars.length)], added: Date.now() });
+    const raw = String(codeOrName || "").trim();
+    if (!raw && !customName) { global.UI.toast("digite um código ou um nome"); return; }
+    const upper = raw.toUpperCase();
+    const code = isRoomCode(upper) ? upper : null;
+    const name = cleanName(customName || raw) || "Amigo";
+    const dup = code
+      ? friends.some(f => f.code === code)
+      : friends.some(f => !f.code && f.name.toLowerCase() === name.toLowerCase());
+    if (dup) { global.UI.toast("já está na sua lista de amigos"); return; }
+    friends.push({
+      code: code,
+      name: name,
+      online: false,
+      avatar: FRIEND_AVS[friends.length % FRIEND_AVS.length],
+      added: Date.now()
+    });
     saveFriends(friends);
-    global.UI.toast(name + " adicionado aos amigos!");
+    global.UI.toast(name + (code ? " adicionado pelo código " + code : " adicionado aos amigos"));
   }
-  const avatars = ["av-red", "av-yellow", "av-green", "av-blue"];
 
   function renderFriendsList(friends) {
     const box = $("friends-list");
+    if (!box) return;
     if (!friends.length) {
-      box.innerHTML = '<div style="color: rgba(255,255,255,.5); font-size: 14px; padding: 20px;">nenhum amigo ainda — adicione um código de 6 caracteres ou um nome</div>';
+      box.innerHTML = '<div class="friends-empty">nenhum amigo ainda — adicione um código de 6 caracteres ou um nome</div>';
       return;
     }
     box.innerHTML = friends.map(f => {
-      const onlineClass = f.online ? "online" : "offline";
-      return `<div class="friend-card" data-code="${f.code}">
-        <div class="friend-avatar ${f.avatar}"></div>
-        <div class="friend-info">
-          <div class="friend-name">${f.name}</div>
-          <div class="friend-status ${onlineClass}">${f.online ? "online" : "offline"}</div>
-        </div>
-        <div class="friend-actions">
-          <button class="friend-btn-small" data-action="join">entrar</button>
-          <button class="friend-btn-small" data-action="remove">remover</button>
-        </div>
-      </div>`;
+      const key = f.code || ("nome:" + f.name);
+      return '<div class="friend-card" data-key="' + escHtml(key) + '">' +
+        '<div class="friend-avatar ' + escHtml(f.avatar) + '"></div>' +
+        '<div class="friend-info">' +
+          '<div class="friend-name">' + escHtml(f.name) + '</div>' +
+          '<div class="friend-status ' + (f.online ? "online" : "offline") + '">' +
+            (f.code ? f.code : "sem código") + '</div>' +
+        '</div>' +
+        '<div class="friend-actions">' +
+          (f.code ? '<button class="friend-btn-small" data-action="join">entrar</button>' : "") +
+          '<button class="friend-btn-small" data-action="remove">remover</button>' +
+        '</div>' +
+      '</div>';
     }).join("");
     // eventos
     box.querySelectorAll(".friend-card").forEach(card => {
-      card.querySelector(".friend-btn-small[data-action='join']").addEventListener("click", () => {
-        const code = card.dataset.code;
-        $("in-code").value = code;
-        $("bt-join").click();
-      });
+      const key = card.dataset.key;
+      const f = friends.find(x => (x.code || ("nome:" + x.name)) === key);
+      if (!f) return;
+      const join = card.querySelector(".friend-btn-small[data-action='join']");
+      if (join) join.addEventListener("click", () => joinRoomFromFriend(f.code));
       card.querySelector(".friend-btn-small[data-action='remove']").addEventListener("click", () => {
-        removeFriend(card.dataset.code);
+        removeFriend(f.code, f.name);
       });
     });
   }
-  function removeFriend(code) {
-    let friends = loadFriends();
-    friends = friends.filter(f => f.code !== code);
-    saveFriends(friends);
-    global.UI.toast("removido da lista de amigos");
+
+  function joinRoomFromFriend(code) {
+    if (!isRoomCode(code)) { global.UI.toast("esse amigo não tem código de sala salvo"); return; }
+    if (mode) leaveToCover();
+    $("in-code").value = code;
+    $("join-panel").classList.remove("hidden");
+    $("bt-join").click();
   }
 
-  // ao entrar, atualizar status dos amigos que já estão na sala
-  function updateFriendsOnline(statusCodes) {
-    const friends = loadFriends();
-    friends.forEach(f => f.online = statusCodes.includes(f.code));
+  function removeFriend(code, name) {
+    const friends = loadFriends().filter(f => code ? f.code !== code : f.name !== name);
     saveFriends(friends);
-    renderFriendsList(friends);
+    global.UI.toast("removido da lista de amigos");
   }
 
   /* ---------- capa ---------- */
@@ -223,18 +257,14 @@
     global.Sfx.unlock();
     global.Sfx.button();
     const name = playerName();
-    const avatar = document.querySelector(".avatar-btn.selected")?.dataset.avatar || "av-red";
-    localStorage.setItem("uno_avatar", avatar);
     mode = "local";
-    Game.startLobby("local", name);
+    Game.startLobby("local", name, profileAvatar());
   });
 
   $("bt-create").addEventListener("click", () => {
     global.Sfx.unlock();
     global.Sfx.button();
     const name = playerName();
-    const avatar = document.querySelector(".avatar-btn.selected")?.dataset.avatar || "av-red";
-    localStorage.setItem("uno_avatar", avatar);
     const btn = $("bt-create");
     btn.disabled = true;
     btn.textContent = "abrindo sala…";
@@ -247,7 +277,7 @@
       }
       mode = "host";
       global.Sfx.join();
-      Game.startLobby("host", name);
+      Game.startLobby("host", name, profileAvatar());
       global.UI.toast("sala aberta — código " + code);
     });
   });
@@ -264,6 +294,7 @@
         return;
       }
       mode = "guest";
+      Game.mySeat = seat;
       global.Sfx.join();
       go("waiting");
       global.UI.toast("conectado! aguardando o anfitrião…");
@@ -271,7 +302,7 @@
       joinMatch = null;
       // limpa o #join= pra um reload não tentar reentrar sozinho
       if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-    });
+    }, profileAvatar());
   }
 
   $("bt-join").addEventListener("click", () => {
@@ -298,6 +329,11 @@
   $("bt-bot-add").addEventListener("click", () => { global.Sfx.button(); act({ k: "bot" }); });
   $("bt-bot-del").addEventListener("click", () => { global.Sfx.button(); act({ k: "botDel" }); });
   $("bt-start").addEventListener("click", () => { global.Sfx.button(); act({ k: "start" }); });
+  $("bt-ready-wait").addEventListener("click", () => {
+    global.Sfx.button();
+    const me = lastMask && lastMask.players ? lastMask.players[lastMask.me] : null;
+    act({ k: "ready", on: !(me && me.ready) });
+  });
   $("bt-lobby-leave").addEventListener("click", () => leaveToCover());
   /* ---------- amigos: navegação e ações ---------- */
   let friendsReturn = "cover";
@@ -317,7 +353,7 @@
     global.Sfx.button();
     const v = $("in-add-friend").value.trim();
     if (!v) { global.UI.toast("digite um código de 6 caracteres ou um nome"); return; }
-    addFriend(v.toUpperCase());
+    addFriend(v, v);
     $("in-add-friend").value = "";
   });
   $("in-add-friend").addEventListener("keydown", e => { if (e.key === "Enter") $("bt-add-friend").click(); });
@@ -426,23 +462,33 @@
   syncSound();
 
   /* ---------- rede: callbacks ---------- */
-  global.Net.onPeerJoin = name => {
+  global.Net.onPeerJoin = (name, cid, av) => {
     const s = Game.state;
     if (!s || s.phase !== "lobby") return "a partida já começou";
     if (s.players.length >= 4) return "sala cheia — máximo 4 jogadores";
+    if (cid && s.players.some(p => p.netId === cid)) return "você já está na sala";
     const idx = s.players.length;
     const displayName = cleanName(name) || ("Jogador " + (idx + 1));
     s.players.push({
-      id: "p" + idx,
+      id: "g" + (cid || Date.now().toString(36)),
+      netId: cid || null,
       name: displayName,
       bot: false, connected: true,
       hand: [], score: 0, uno: false, declaredUno: false,
-      av: AVS[idx % 4]
+      ready: false,
+      av: AVS.includes(av) ? av : AVS[idx % 4]
     });
     Game.log(displayName + " entrou na sala", "good");
     global.Sfx.join();
     Game.fire();
     return idx;
+  };
+
+  // o engine remove/insere jogadores (bots); o assento de um convidado é sempre o atual
+  global.Net.seatLookup = cid => {
+    const s = Game.state;
+    if (!s || !cid) return -1;
+    return s.players.findIndex(p => p.netId === cid);
   };
 
   global.Net.onPeerLeave = seat => {
@@ -467,16 +513,17 @@
   };
 
   /* ---------- chat da sala + notificações ---------- */
-  const CHAT_KEY = "uno_chat_msgs";
-  const escChat = s => String(s).replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
+  // cada sala tem sua própria conversa (o mesmo navegador pode visitar salas diferentes)
+  const chatKey = () => "uno_chat_msgs:" + (global.Net.code || "fora-da-sala");
+  const escChat = escHtml;
   const loadChatMessages = () => {
     try {
-      const msgs = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]");
+      const msgs = JSON.parse(localStorage.getItem(chatKey()) || "[]");
       return Array.isArray(msgs) ? msgs.slice(-100) : [];
     } catch (_) { return []; }
   };
   const saveChatMessages = msgs => {
-    try { localStorage.setItem(CHAT_KEY, JSON.stringify(msgs.slice(-100))); } catch (_) {}
+    try { localStorage.setItem(chatKey(), JSON.stringify(msgs.slice(-100))); } catch (_) {}
   };
   const pushChatMessage = msg => {
     const msgs = loadChatMessages();
@@ -550,10 +597,9 @@
     const input = $("chat-input");
     const text = input.value.trim();
     if (!text) return;
-    const m = Game.state;
-    const me = m ? m.players[m.me] : null;
-    const name = me ? me.name : playerName();
-    const av = (me && me.av) || "av-red";
+    const me = lastMask && lastMask.players ? lastMask.players[lastMask.me] : null;
+    const name = (me && me.name) || playerName();
+    const av = (me && me.av) || profileAvatar();
     pushChatMessage({ name: name, text: text, av: av, time: new Date().toLocaleTimeString(), own: true });
     global.Net.sendChat(text, name, av);
     if (chatVisible) renderChatMessages(loadChatMessages());
@@ -564,6 +610,7 @@
   $("chat-input").addEventListener("keydown", e => { if (e.key === "Enter") sendChat(); });
 
   global.Net.onChat = msg => {
+    if (!mode) return;
     const line = {
       name: msg.name || "Jogador",
       text: msg.text || "",

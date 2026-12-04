@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UNO — cartas online</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23111'/%3E%3Cellipse cx='32' cy='32' rx='26' ry='16' fill='%23d92b1e' stroke='%23fff' stroke-width='3' transform='rotate(-8 32 32)'/%3E%3Ctext x='32' y='39' font-size='19' font-weight='900' font-style='italic' fill='%23fff' text-anchor='middle' font-family='Arial'%3EUNO%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="css/style.css?v=8">
+<link rel="stylesheet" href="css/style.css?v=10">
 </head>
 <body>
 
@@ -34,6 +34,7 @@
       <button id="bt-sound" class="ghost">som: ligado</button>
       <button id="bt-rules" class="ghost">regras</button>
       <button id="bt-friends-cover" class="ghost">amigos</button>
+      <button id="bt-profile-cover" class="ghost">perfil</button>
     </div>
     <div id="cover-hint" class="hint"></div>
   </div>
@@ -56,6 +57,7 @@
       <div>vitórias: <span id="profile-wins">0</span></div>
       <div>partidas: <span id="profile-games">0</span></div>
     </div>
+    <button id="bt-profile-back" class="btn btn-ghost btn-sm">voltar</button>
   </div>
 </div>
 
@@ -108,6 +110,7 @@
       <div id="wait-code" class="code">------</div>
     </div>
     <div id="wait-players" class="lobby-players"></div>
+    <button id="bt-ready-wait" class="btn btn-red btn-sm">estou pronto</button>
     <div id="waiting-hint" class="hint">aguardando o anfitri&atilde;o iniciar a partida&hellip;</div>
     <button id="bt-wait-leave" class="btn btn-ghost btn-sm">sair da sala</button>
   </div>
@@ -236,8 +239,9 @@
       <li>Comece com 7 cartas. Jogue cartas da mesma cor, mesmo n&uacute;mero/s&iacute;mbolo, ou um curinga.</li>
       <li>&#8856; bloqueia o pr&oacute;ximo jogador. &#8644; inverte o sentido (com 2 jogadores, bloqueia). +2 faz o pr&oacute;ximo comprar 2 e ser pulado.</li>
       <li>Curinga escolhe a cor. +4: o pr&oacute;ximo compra 4 e &eacute; pulado &mdash; s&oacute; &eacute; v&aacute;lido se voc&ecirc; n&atilde;o tiver a cor atual na m&atilde;o.</li>
-      <li>Na sua vez: jogue uma carta v&aacute;lida ou compre uma carta da mesa (pode jog&aacute;-la em seguida ou passar).</li>
-      <li>Fale UNO! ao ficar com 1 carta. Se esquecer, compra 2 de penalidade.</li>
+      <li>Na sua vez: jogue uma carta v&aacute;lida ou compre uma carta &mdash; comprou, a vez passa automaticamente.</li>
+      <li>Fale UNO! s&oacute; com exatamente 1 carta na m&atilde;o. Se esquecer, compra 2 de penalidade.</li>
+      <li>Cada turno tem 10 segundos: sem jogar, o jogo escolhe a melhor carta ou compra e passa. A partida tem 5 minutos; no fim vence quem tiver menos cartas.</li>
       <li>Quem zera a m&atilde;o marca os pontos das cartas dos outros (n&uacute;mero = valor, a&ccedil;&atilde;o = 20, curinga = 50). Primeiro a 500 vence.</li>
     </ul>
     <button id="bt-rules-close" class="btn btn-ghost btn-sm">fechar</button>
@@ -254,10 +258,10 @@
 
 <div id="toast" class="toast hidden"></div>
 
-<script src="js/sfx.js?v=8"></script>
-<script src="js/engine.js?v=8"></script>
-<script src="js/net.js?v=8"></script>
-<script src="js/ui.js?v=8"></script>
-<script src="js/main.js?v=8"></script>
+<script src="js/sfx.js?v=10"></script>
+<script src="js/engine.js?v=10"></script>
+<script src="js/net.js?v=10"></script>
+<script src="js/ui.js?v=10"></script>
+<script src="js/main.js?v=10"></script>
 </body>
 </html>

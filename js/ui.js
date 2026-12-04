@@ -14,6 +14,7 @@
     graceEnd: 0,
     seenLog: new Set(),
     dealtRound: -1,
+    matchRecorded: false,
 
     /* ---------- telas ---------- */
     screen(name) {
@@ -37,10 +38,25 @@
       $("modal-info").classList.remove("hidden");
     },
 
+    /* estatísticas do perfil local (uma partida conta uma vez) */
+    recordMatch(win) {
+      try {
+        const games = (Number(localStorage.getItem("uno_games")) || 0) + 1;
+        const wins = (Number(localStorage.getItem("uno_wins")) || 0) + (win ? 1 : 0);
+        localStorage.setItem("uno_games", String(games));
+        localStorage.setItem("uno_wins", String(wins));
+        const g = $("profile-games"), w = $("profile-wins");
+        if (g) g.textContent = games;
+        if (w) w.textContent = wins;
+      } catch (_) {}
+    },
+
     /* ---------- lobbi ---------- */
     lobby(kind, m) {
       // kind: 'local' | 'host' | 'guest'
       const players = m.players;
+      const meSeat = typeof m.me === "number" ? m.me : 0;
+      const mine = players[meSeat];
       // ao voltar para a sala, nenhum modal da mesa deve continuar na frente
       $("modal-round").classList.add("hidden");
       $("modal-color").classList.add("hidden");
@@ -63,18 +79,19 @@
       other.innerHTML = "";
       box.innerHTML = "";
       players.forEach((p, i) => {
+        const isMe = i === meSeat;
         const chip = document.createElement("div");
-        chip.className = "seat-chip";
+        chip.className = "seat-chip" + (isMe ? " me" : "");
         const av = document.createElement("div");
         av.className = "avatar " + (p.av || AV[i % 4]);
         av.textContent = (p.name || "?").charAt(0).toUpperCase();
         const txt = document.createElement("div");
         const nm = document.createElement("div");
         nm.className = "s-name";
-        nm.textContent = p.name + (i === 0 ? " (anfitrião)" : "");
+        nm.textContent = p.name + (i === 0 ? " (anfitrião)" : "") + (isMe && i !== 0 ? " (você)" : "");
         const tg = document.createElement("div");
-        tg.className = "s-tag";
-        tg.textContent = p.bot ? "bot" : i === 0 ? "você" : "online";
+        tg.className = "s-tag" + (!p.bot && i !== 0 ? (p.ready ? " ready" : " wait") : "");
+        tg.textContent = p.bot ? "bot" : isMe ? "você" : i === 0 ? "anfitrião" : p.ready ? "pronto" : "aguardando";
         txt.appendChild(nm);
         txt.appendChild(tg);
         chip.appendChild(av);
@@ -97,16 +114,43 @@
       }
 
       const enough = players.length >= 2;
-      $("bt-start").disabled = !enough;
+      const otherHumans = players.filter((p, i) => i !== 0 && !p.bot);
+      const missing = otherHumans.filter(p => !p.ready);
+      const readyN = otherHumans.filter(p => p.ready).length;
+      const canStart = enough && (kind === "local" || missing.length === 0);
+      const startBtn = $("bt-start");
+      startBtn.disabled = !canStart;
+      startBtn.textContent = kind !== "local" && missing.length
+        ? "aguardando prontos (" + readyN + "/" + otherHumans.length + ")"
+        : "começar";
       $("bt-bot-add").disabled = players.length >= 4;
       $("bt-bot-del").disabled = players.length <= 2;
-      const hint = kind === "guest"
-        ? "aguardando o anfitrião iniciar a partida…"
-        : enough
-          ? "pronto — pode começar (" + players.length + " jogadores)"
-          : "aguardando jogadores… mínimo 2";
-      if (kind === "guest") $("waiting-hint").textContent = hint;
-      else $("lobby-hint").textContent = hint;
+
+      // convidado: botão de pronto (o anfitrião só libera o início quando todos marcarem)
+      const readyBtn = $("bt-ready-wait");
+      if (readyBtn) {
+        readyBtn.classList.toggle("hidden", kind !== "guest");
+        if (kind === "guest") {
+          const ready = !!(mine && mine.ready);
+          readyBtn.textContent = ready ? "pronto ✓ (cancelar)" : "estou pronto";
+          readyBtn.classList.toggle("on", ready);
+          readyBtn.disabled = !mine;
+        }
+      }
+
+      let hint;
+      if (kind === "guest") {
+        hint = mine && mine.ready
+          ? "você está pronto — aguardando o anfitrião começar"
+          : "marque pronto para liberar o início da partida";
+        $("waiting-hint").textContent = hint;
+      } else {
+        if (!enough) hint = "aguardando jogadores… mínimo 2";
+        else if (kind === "host" && missing.length)
+          hint = "aguardando " + missing.map(p => p.name).join(", ") + " marcar pronto";
+        else hint = "pronto — pode começar (" + players.length + " jogadores)";
+        $("lobby-hint").textContent = hint;
+      }
     },
 
     /* ---------- mesa ---------- */
@@ -116,6 +160,14 @@
       const prev = this.prev;
       const me = m.me;
       const myTurn = m.phase === "playing" && m.turn === me;
+
+      // conta a partida no perfil só na transição real para o fim (evita contar de novo a cada render)
+      if (m.phase !== "matchover") this.matchRecorded = false;
+      if (m.phase === "matchover" && !this.matchRecorded && prev &&
+          (prev.phase === "playing" || prev.phase === "roundover")) {
+        this.matchRecorded = true;
+        this.recordMatch(m.winner === me);
+      }
 
       // se o turno passou (inclusive por timeout), fecha a escolha de cor pendente
       if (!myTurn && this.pendingWild) {
@@ -210,7 +262,9 @@
       const unoBtn = $("bt-uno");
       const myCount = mine && mine.hand ? mine.hand.length : 0;
       const said = !!(mine && mine.uno);
-      const canUno = !!(mine && !said && (myCount === 1 || myCount === 2 || m.grace != null));
+      // regra do usuário: o botão só aparece (e libera) com exatamente 1 carta
+      const canUno = !!(mine && !said && myCount === 1);
+      unoBtn.classList.toggle("hidden", myCount !== 1);
       unoBtn.disabled = !canUno;
       unoBtn.classList.toggle("said", said && myCount === 1);
 
@@ -296,7 +350,8 @@
       const n = cards.length;
       const mid = (n - 1) / 2;
       const overlap = n > 13 ? -46 : n > 8 ? -36 : -26;
-      const roundKey = m.phase + ":" + m.round + ":" + n;
+      // a chave inclui os ids: qualquer troca de carta recria os nós e seus cliques
+      const roundKey = m.phase + ":" + m.round + ":" + cards.map(c => c.id).join(",");
       const fresh = this.dealtRound === m.round && (!prev || prev.phase !== "playing");
 
       if (box.dataset.key !== roundKey) {
@@ -387,7 +442,8 @@
           '<span class="sr-name">' + esc(p.name) + "</span>" +
           '<span class="sr-cards">' + p.count + " carta" + (p.count === 1 ? "" : "s") + "</span></span>" +
           '<span class="sr-pts">' + p.score + " pts" +
-          (p.i === m.winner ? " (+" + m.roundPts + ")" : "") + "</span>";
+          (m.phase === "roundover" && p.i === m.winner && m.roundPts != null
+            ? " (+" + m.roundPts + ")" : "") + "</span>";
         list.appendChild(row);
       });
       $("round-points").textContent = "cartas restantes valem pontos — quem zera leva a soma.";
@@ -408,15 +464,26 @@
         m.winner == null ? "empate por tempo!" :
         esc(m.players[m.winner].name) + " venceu a partida";
       const isHost = m.me === 0;
-      $("round-points").textContent = "placar final — meta de " + m.target + " pontos." +
-        (isHost ? "" : " só o anfitrião pode reiniciar.");
+      const humans = m.players.filter(p => !p.bot);
+      const mine = m.players[m.me];
+      const myReady = !!(mine && mine.ready);
+      const readyN = humans.filter(p => p.ready).length;
+      const missing = humans.filter(p => !p.ready);
+      $("round-points").textContent = "placar final — meta de " + m.target + " pontos. " +
+        (missing.length
+          ? "para jogar de novo, todos precisam confirmar (" + readyN + "/" + humans.length + ")" +
+            (missing.length ? " — falta " + missing.map(p => p.name).join(", ") : "")
+          : "todo mundo confirmou — reiniciando…");
       $("bt-next-round").classList.add("hidden");
       $("bt-new-game").classList.remove("hidden");
       $("bt-to-lobby").classList.remove("hidden");
       $("bt-to-cover").classList.remove("hidden");
-      $("bt-new-game").disabled = !isHost;
+      const newBtn = $("bt-new-game");
+      newBtn.disabled = myReady;
+      newBtn.textContent = myReady
+        ? "aguardando... (" + readyN + "/" + humans.length + ")"
+        : isHost ? "novo jogo" : "jogar de novo";
       $("bt-to-lobby").disabled = !isHost;
-      $("bt-new-game").textContent = isHost ? "novo jogo" : "novo jogo (host)";
       $("bt-to-lobby").textContent = isHost ? "voltar à sala" : "voltar à sala (host)";
     },
 

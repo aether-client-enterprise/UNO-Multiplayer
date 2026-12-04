@@ -136,16 +136,18 @@
     TURN_LIMIT_MS: 10000,  // 10 segundos
 
     /* ---------- ciclo de sala ---------- */
-    startLobby(mode, hostName) {
+    startLobby(mode, hostName, avatar) {
       this.mode = mode;
       this.mySeat = 0;
       this.clearTimers();
       this.clearGameTimer();
       this.state = {
+        mode: mode,
         phase: "lobby",
         players: [{
           id: "p0", name: hostName || "Jogador", bot: false, connected: true,
-          hand: [], score: 0, uno: false, declaredUno: false
+          hand: [], score: 0, uno: false, declaredUno: false,
+          ready: false, av: avatar || "av-red"
         }],
         turn: 0, dir: 1, round: 1,
         color: null, top: null, topRot: 0,
@@ -153,7 +155,7 @@
         drawnThisTurn: false,
         turnStartedAt: null,  // início do turno atual (contagem de 10s)
         turnLimit: this.TURN_LIMIT_MS,
-        grace: null,          // {seat, until}
+        graces: {},           // seat -> {until, timer, failMsg} (mais de um UNO pendente por vez)
         log: [], last: null,  // last: {kind, text}
         winner: null, roundPts: null
       };
@@ -173,7 +175,7 @@
       s.players.push({
         id: "p" + s.players.length, name, bot: true, connected: true,
         hand: [], score: 0, uno: false, declaredUno: false,
-        av: colors[s.players.length % colors.length]
+        ready: true, av: colors[s.players.length % colors.length]
       });
       this.log(name + " entrou (bot)", "good");
       this.fire();
@@ -193,13 +195,30 @@
       if (!s || idx < 0 || idx >= s.players.length) return;
       const wasTurn = s.turn === idx;
       const leaving = s.players[idx].name;
+      // janelas de UNO abertas: descarta a de quem saiu e reajusta as demais
+      if (s.graces) {
+        const old = s.graces;
+        s.graces = {};
+        for (const k in old) {
+          const seat = Number(k);
+          const g = old[k];
+          if (seat === idx) { clearTimeout(g.timer); continue; }
+          g.seat = seat > idx ? seat - 1 : seat;
+          s.graces[g.seat] = g;
+        }
+      }
       s.players.splice(idx, 1);
       this.log(leaving + " saiu da mesa", "bad");
       if (s.players.length < 2) {
         this.clearTimers();
+        this.clearGameTimer();
         s.phase = "lobby";
         s.turn = 0;
-        s.grace = null;
+        s.winner = null;
+        s.roundPts = null;
+        s.drawnThisTurn = false;
+        s.turnStartedAt = null;
+        for (const p of s.players) p.ready = false;
         this.fire();
         return;
       }
@@ -214,14 +233,14 @@
           }
           s.drawnThisTurn = false;
         }
-        if (s.grace && s.grace.seat === idx) { clearTimeout(s.grace.timer); s.grace = null; }
-        else if (s.grace && s.grace.seat > idx) s.grace.seat -= 1;
         this.startTurnTimer();
         this.scheduleBot();
       } else if (s.phase === "roundover" || s.phase === "matchover") {
         if (idx < s.turn) s.turn = Math.max(0, s.turn - 1);
         if (s.winner === idx) s.winner = 0; // anfitrião assume o papel de "próxima rodada"
         else if (s.winner !== null && s.winner > idx) s.winner -= 1;
+        // consenso de revanche: quem saiu não pode mais confirmar; todos recomeçam
+        for (const p of s.players) p.ready = false;
       }
       this.fire();
     },
@@ -271,12 +290,17 @@
       s.color = null;
       s.top = null;
       s.drawnThisTurn = false;
-      s.grace = null;
+      s.graces = {};
       s.winner = null;
       s.roundPts = null;
       s.draw = shuffle(buildDeck());
       s.discard = [];
-      for (const p of s.players) { p.hand = []; p.uno = false; p.declaredUno = false; }
+      for (const p of s.players) {
+        p.hand = [];
+        p.uno = false;
+        p.declaredUno = false;
+        p.ready = false;
+      }
       for (let i = 0; i < 7; i++) {
         for (const p of s.players) p.hand.push(s.draw.pop());
       }
@@ -293,6 +317,26 @@
       s.color = first.color;
       s.topRot = Math.round(Math.random() * 24 - 12);
       s.turn = Math.floor(Math.random() * s.players.length);
+
+      // a primeira carta também vale como jogada: aplica bloqueio, inversão e +2
+      const starter = s.turn;
+      if (first.kind === "skip") {
+        s.turn = this.seatAt(starter, 1);
+        this.log(s.players[starter].name + " foi bloqueado(a) pela primeira carta", "bad");
+      } else if (first.kind === "reverse") {
+        s.dir = -1;
+        if (s.players.length === 2) {
+          s.turn = this.seatAt(starter, 1);
+          this.log("inversão: " + s.players[starter].name + " foi pulado(a) na primeira carta", "bad");
+        } else {
+          this.log("sentido invertido pela primeira carta", null);
+        }
+      } else if (first.kind === "draw2") {
+        this.give(starter, 2);
+        s.turn = this.seatAt(starter, 1);
+        this.log(s.players[starter].name + " comprou 2 na primeira carta e perdeu a vez", "bad");
+      }
+
       s.last = { kind: "start", text: "rodada " + s.round + " começou" };
       this.log("rodada " + s.round + " — boa sorte!", "good");
       this.startTurnTimer();
@@ -300,53 +344,97 @@
       this.scheduleBot();
     },
 
-    /* rastreia se o convidado já aprovou o início */
-    act(seat, a) {
+    /* todos os humanos prontos (bots não contam) */
+    allHumansReady(ignoreHost) {
+      const s = this.state;
+      if (!s) return false;
+      const humans = s.players.filter((p, i) => !p.bot && !(ignoreHost && i === 0));
+      return humans.every(p => p.ready);
+    },
+
+    startNewMatch() {
       const s = this.state;
       if (!s) return;
-      if (a.k === "start") {
-        // modo local: anfitrião pode começar sozinho (contra bots ou humano)
-        // usa o modo global do main.js como fallback se s.mode estiver indefinido
-        const isLocalMode = s.mode === "local" || (typeof mode !== 'undefined' && mode === "local");
-        if (isLocalMode && seat === 0 && s.players.length >= 2) { s.round = 1; for (const p of s.players) p.score = 0; this.startRound(); return; }
-        // multiplayer: precisa de 2 jogadores humanos (host + guest) para concordarem juntos
-        if (s.phase === "lobby" && s.players.length >= 2 && seat === 0) {
-          // conta humanos
-          const humanos = s.players.filter(p => !p.bot).length;
-          if (humanos >= 2) {
-            // 2+ humanos presentes: começa imediatamente
-            s.round = 1; for (const p of s.players) p.score = 0; this.startRound();
-          } else if (humanos === 1 && !s.consensoHost) {
-            // só host humano: marca que concordou e aguarda o guest também concordar
-            s.consensoHost = true;
-            if (s.consensoHost && s.consensoGuest) {
-              s.round = 1; for (const p of s.players) p.score = 0; this.startRound();
-            }
-          }
-          return;
-        }
+      this.clearTimers();
+      this.clearGameTimer();
+      s.round = 1;
+      for (const p of s.players) {
+        p.score = 0;
+        p.ready = false;
+        p.uno = false;
+        p.declaredUno = false;
+        p.hand = [];
+      }
+      this.startRound();
+    },
+
+    act(seat, a) {
+      const s = this.state;
+      if (!s || !a || typeof a.k !== "string") return;
+
+      // pronto na sala (convidado) — o anfitrião começa quando todos estiverem prontos
+      if (a.k === "ready") {
+        if (s.phase !== "lobby") return;
+        const p = s.players[seat];
+        if (!p || p.bot) return;
+        p.ready = typeof a.on === "boolean" ? a.on : !p.ready;
+        this.log(p.name + (p.ready ? " está pronto" : " cancelou o pronto"), p.ready ? "good" : null);
+        this.fire();
         return;
       }
+
+      if (a.k === "start") {
+        if (s.phase !== "lobby" || seat !== 0 || s.players.length < 2) return;
+        const local = this.mode === "local" || s.mode === "local";
+        if (!local && !this.allHumansReady(true)) {
+          const pend = s.players.filter((p, i) => i > 0 && !p.bot && !p.ready).map(p => p.name);
+          this.log("aguardando " + pend.join(", ") + (pend.length === 1 ? " ficar pronto" : " ficarem prontos"), null);
+          this.fire();
+          return;
+        }
+        s.players[0].ready = true; // apertar começar também é o consentimento do anfitrião
+        this.startNewMatch();
+        return;
+      }
+
       if (a.k === "bot" && seat === 0 && s.phase === "lobby") return this.addBot();
       if (a.k === "botDel" && seat === 0 && s.phase === "lobby") return this.delBot();
+
       if (a.k === "nextRound") {
         // o vencedor da rodada ou o anfitrião (seat 0) avança — bots não apertam botão
         if (s.phase === "roundover" && (seat === 0 || seat === s.winner)) this.startRoundNext();
         return;
       }
+
       if (a.k === "rematch") {
-        if (s.phase === "matchover" && seat === 0) { s.round = 1; for (const p of s.players) p.score = 0; this.startRound(); }
+        // revanche online: cada humano confirma; a partida começa quando todos confirmam
+        if (s.phase !== "matchover") return;
+        const p = s.players[seat];
+        if (!p || p.bot) return;
+        p.ready = true;
+        if (this.allHumansReady()) {
+          this.startNewMatch();
+        } else {
+          const humans = s.players.filter(x => !x.bot);
+          const prontos = humans.filter(x => x.ready).length;
+          this.log("revanche " + prontos + "/" + humans.length + " — falta " +
+            humans.filter(x => !x.ready).map(x => x.name).join(", "), null);
+          this.fire();
+        }
         return;
       }
+
       if (a.k === "backToLobby") {
         if (s.phase === "matchover" && seat === 0) this.backToLobby();
         return;
       }
+
       // UNO pode ser declarado fora da própria vez (a janela de carência continua)
       if (a.k === "uno") {
         if (s.phase !== "playing") return;
         return this.declareUno(seat);
       }
+
       if (s.phase !== "playing" || seat !== s.turn) return;
 
       if (a.k === "play") return this.playCard(seat, a.id, a.color);
@@ -374,18 +462,17 @@
       s.discard = [];
       s.drawnThisTurn = false;
       s.turnStartedAt = null;
-      s.grace = null;
+      s.graces = {};
       s.winner = null;
       s.roundPts = null;
       s.last = null;
       s.log = [];
-      s.consensoHost = false;
-      s.consensoGuest = false;
       for (const p of s.players) {
         p.hand = [];
         p.score = 0;
         p.uno = false;
         p.declaredUno = false;
+        p.ready = false;
       }
       this.log("de volta à sala — preparem-se!", "good");
       this.fire();
@@ -446,13 +533,10 @@
 
       s.last = { kind: kind, text: this.eventText(kind, who) };
 
-      // UNO
+      // UNO — só vale com exatamente 1 carta, na janela aberta depois da jogada
       if (p.hand.length === 1) {
-        if (p.declaredUno) {
-          p.uno = true;
-          p.declaredUno = false;
-          this.log(who + " falou UNO!", "good");
-        } else if (p.bot) {
+        p.uno = false;
+        if (p.bot) {
           if (Math.random() < 0.9) {
             p.uno = true;
             this.log(who + " falou UNO!", "good");
@@ -504,19 +588,20 @@
 
     declareUno(seat) {
       const s = this.state;
+      if (!s || s.phase !== "playing") return;
       const p = s.players[seat];
       if (!p) return;
-      const inGrace = !!(s.grace && s.grace.seat === seat);
-      // somente com 1 carta na mão — conforme requisito: gritar UNO só com 1 carta
-      if (!inGrace && p.hand.length !== 1) return this.reject(seat);
+      // gritar UNO só vale com exatamente 1 carta na mão
+      if (p.hand.length !== 1) return this.reject(seat);
       if (p.uno) return; // já falou UNO nesta rodada
-      if (inGrace) {
-        // chegou a tempo: cancela a penalidade
-        clearTimeout(s.grace.timer);
-        s.grace = null;
+      const g = s.graces && s.graces[seat];
+      if (g) {
+        // chegou a tempo: cancela a penalidade pendente
+        clearTimeout(g.timer);
+        delete s.graces[seat];
       }
       p.uno = true;
-      p.declaredUno = p.hand.length === 2; // pré-declarou: vale ao baixar para 1
+      p.declaredUno = false;
       this.log(p.name + " falou UNO!", "good");
       Sfx.uno();
       this.fire();
@@ -538,6 +623,11 @@
 
     give(seat, count) {
       const s = this.state;
+      // quem recebe carta deixa de estar a 1 carta: a janela de UNO não faz mais sentido
+      if (s.graces && s.graces[seat]) {
+        clearTimeout(s.graces[seat].timer);
+        delete s.graces[seat];
+      }
       for (let i = 0; i < count; i++) {
         const c = this.takeOne();
         if (c) s.players[seat].hand.push(c);
@@ -559,29 +649,29 @@
 
     setGrace(seat, ms, failMsg) {
       const s = this.state;
-      if (s.grace) clearTimeout(s.grace.timer);
+      if (!s.graces) s.graces = {};
+      if (s.graces[seat]) clearTimeout(s.graces[seat].timer);
       const g = { seat: seat, until: Date.now() + ms, failMsg: failMsg, timer: null };
       g.timer = setTimeout(() => {
-        if (this.state && this.state.grace === g) {
-          const p = this.state.players[seat];
-          if (p && p.hand.length === 1) {
-            this.give(seat, 2);
-            this.log(p.name + " não falou UNO — comprou 2!", "bad");
-            this.state.last = { kind: "penalty", text: p.name + " pegou +2" };
-            Sfx.penalty();
-          }
-          this.state.grace = null;
-          this.fire();
+        const st = this.state;
+        if (!st || st.phase !== "playing" || !st.graces || st.graces[seat] !== g) return;
+        delete st.graces[seat];
+        const p = st.players[seat];
+        if (p && p.hand.length === 1) {
+          this.give(seat, 2);
+          this.log(p.name + " não falou UNO — comprou 2!", "bad");
+          st.last = { kind: "penalty", text: p.name + " pegou +2" };
+          Sfx.penalty();
         }
+        this.fire();
       }, ms);
-      s.grace = g;
+      s.graces[seat] = g;
     },
 
     endRound(seat, lastCard) {
       const s = this.state;
       this.clearTimers();
       this.pauseGameTimer();
-      s.grace = null;
       let pts = 0;
       for (const p of s.players) for (const c of p.hand) pts += cardPoints(c);
       s.players[seat].score += pts;
@@ -601,9 +691,8 @@
     },
 
     reject(seat) {
-      Sfx.invalid();
       if (this.state && this.state.players[seat] === undefined) return;
-      // sinaliza pro cliente local tremer a carta (só afeta quem tentou)
+      // sinaliza pro cliente local (o som fica por conta da interface, sem tocar 2x)
       this.onReject && this.onReject(seat);
     },
 
@@ -656,9 +745,10 @@
     clearTimers() {
       for (const t of this.timers) clearTimeout(t);
       this.timers = [];
-      if (this.state && this.state.grace) {
-        clearTimeout(this.state.grace.timer);
-        this.state.grace = null;
+      const s = this.state;
+      if (s && s.graces) {
+        for (const seat in s.graces) clearTimeout(s.graces[seat].timer);
+        s.graces = {};
       }
       this.clearTurnTimer();
     },
@@ -707,6 +797,8 @@
       const leaders = s.players.filter(p => p.hand.length === minCards);
       this.clearTimers();
       s.phase = "matchover";
+      s.roundPts = null;
+      for (const p of s.players) p.ready = false;
       if (leaders.length === 1) {
         const winnerSeat = s.players.indexOf(leaders[0]);
         s.winner = winnerSeat;
@@ -740,8 +832,8 @@
           ? Math.max(0, this.TURN_LIMIT_MS - (Date.now() - s.turnStartedAt))
           : null,
         turnLimit: this.TURN_LIMIT_MS,
-        grace: s.grace && s.grace.seat === viewer
-          ? Math.max(0, s.grace.until - Date.now()) : null,
+        grace: s.graces && s.graces[viewer]
+          ? Math.max(0, s.graces[viewer].until - Date.now()) : null,
         winner: s.winner,
         roundPts: s.roundPts,
         target: TARGET,
@@ -753,6 +845,7 @@
           connected: p.connected,
           score: p.score,
           uno: p.uno,
+          ready: !!p.ready,
           av: p.av || null,
           hand: i === viewer ? p.hand : null,
           count: p.hand.length

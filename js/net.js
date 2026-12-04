@@ -68,12 +68,17 @@
 
   function payloadStr(p) {
     if (typeof p === "string") return p;
-    if (p && typeof p.toString === "function" && p.toString !== Uint8Array.prototype.toString) return p.toString();
-    if (p && typeof p.length === "number") {
+    // mqtt.js entrega Uint8Array/Buffer: decodifica UTF-8 de verdade (nome com acento)
+    if (p instanceof Uint8Array) {
+      try { return new TextDecoder("utf-8").decode(p); } catch (_) {}
       let out = "";
       for (let i = 0; i < p.length; i++) out += String.fromCharCode(p[i]);
       return out;
     }
+    if (p instanceof ArrayBuffer) {
+      try { return new TextDecoder("utf-8").decode(new Uint8Array(p)); } catch (_) {}
+    }
+    if (p && typeof p.toString === "function") return p.toString();
     return String(p);
   }
   function parse(p) {
@@ -116,6 +121,7 @@
     seat: null,        // convidado: meu índice
     myName: null,
     seats: new Map(),  // anfitrião: clientId -> {seat, tok}
+    seatLookup: null,  // anfitrião: cid -> assento atual (o engine pode remover/inserir jogadores)
     _maskFn: null,
     _offlined: false,
 
@@ -130,20 +136,24 @@
     onChat: null,      // todos: mensagem de chat de outro jogador
 
     /* ---------------- anfitrião ---------------- */
-    host(name, cb, attempt) {
+    host(name, cb) {
       this.role = "host";
       this.myName = name;
-      if (!this.code || attempt > 0) this.code = randCode();
+      this.code = randCode();
+      this.seats.clear();
+      this._maskFn = null;
+      this._offlined = false;
       ensureMqtt(err => {
-        if (err) return cb(new Error("sem internet: biblioteca de rede não carregou"));
+        if (err) { this.role = null; this.code = null; return cb(new Error("sem internet: biblioteca de rede não carregou")); }
         if (this.client) { try { this.client.end(true); } catch (_) {} }
-        this.cid = this.cid || randId();
+        this.client = null;
+        this.cid = randId();
         const b = base(this.code);
         connectList({
           clientId: "uh" + randId(),
           will: { topic: b + "/meta", payload: "", qos: 1, retain: true }
         }, 0, (err, client) => {
-          if (err) return cb(err);
+          if (err) { this.role = null; this.code = null; return cb(err); }
           this.client = client;
           let opened = false;
           const onReady = () => {
@@ -179,33 +189,22 @@
         this.routeChat(p);
         return;
       }
-      if (t === b + "/consensoStart") {
-        const m = parse(p);
-        if (!m) return;
-        // host: recebeu resposta do guest
-        if (seat === 0) {
-          if (m.ok) { s.consensoGuest = true; }
-        } else {
-          // guest: responde confirmando
-          this.pub(b + "/consensoStart", { from: this.cid, ok: true }, false);
-          s.consensoGuest = true;
-        }
-        if (s.consensoHost && s.consensoGuest) {
-          if (global.Net.onState) global.Net.onState(Game.state);
-        }
-        return;
-      }
       if (t === b + "/join") {
         const m = parse(p);
         if (!m || !m.n) return;
         if (this.seats.has(m.n)) {
           // reconexão de quem já está: reenvia assento + estado retido
           const e = this.seats.get(m.n);
-          this.pub(b + "/hello/" + m.n, { seat: e.seat, tok: e.tok }, true);
-          if (this._maskFn) this.pub(b + "/state/" + m.n, this._maskFn(e.seat), true);
+          const seat = this.currentSeat(m.n);
+          if (seat >= 0) {
+            this.pub(b + "/hello/" + m.n, { seat: seat, tok: e.tok }, true);
+            if (this._maskFn) this.pub(b + "/state/" + m.n, this._maskFn(seat), true);
+          }
           return;
         }
-        const r = this.onPeerJoin ? this.onPeerJoin(String(m.name || "Jogador").replace(/[<>]/g, "").slice(0, 14)) : -1;
+        const r = this.onPeerJoin
+          ? this.onPeerJoin(String(m.name || "Jogador").replace(/[<>]/g, "").slice(0, 14), m.n, m.av)
+          : -1;
         if (typeof r === "number" && r >= 0) {
           const tok = randId();
           this.seats.set(m.n, { seat: r, tok: tok });
@@ -220,7 +219,8 @@
         const cid = t.slice((b + "/act/").length);
         const e = this.seats.get(cid);
         const m = parse(p);
-        if (e && m && m.tok === e.tok && this.onAction) this.onAction(e.seat, m.a);
+        const seat = this.currentSeat(cid);
+        if (e && m && m.tok === e.tok && seat >= 0 && this.onAction) this.onAction(seat, m.a);
         return;
       }
       if (t.indexOf(b + "/presence/") === 0) {
@@ -228,25 +228,41 @@
         if (payloadStr(p).trim() !== "") return;
         const e = this.seats.get(cid);
         if (!e) return;
+        // assento atual antes de sumir do mapa (bots podem ter sido removidos no meio)
+        const seat = this.seatLookup ? this.currentSeat(cid) : e.seat;
         this.seats.delete(cid);
         this.pub(b + "/voice/u/" + cid, "", true); // limpa status de voz de quem caiu
-        // remove do mapa os assentos acima do que saiu (o engine faz splice no mesmo índice)
-        for (const [k, v] of this.seats) if (v.seat > e.seat) v.seat -= 1;
-        this.onPeerLeave && this.onPeerLeave(e.seat);
+        this.pub(b + "/state/" + cid, "", true);
+        this.pub(b + "/hello/" + cid, "", true);
+        if (seat >= 0) this.onPeerLeave && this.onPeerLeave(seat);
         if (this._maskFn) this.broadcastState(this._maskFn);
       }
     },
 
+    /* assento atual de um convidado — o engine pode remover bots e deslocar índices */
+    currentSeat(cid) {
+      let seat = -1;
+      if (this.seatLookup) {
+        try { seat = this.seatLookup(cid); } catch (_) { seat = -1; }
+      }
+      if (seat >= 0) {
+        const e = this.seats.get(cid);
+        if (e) e.seat = seat;
+      }
+      return seat;
+    },
+
     /* ---------------- convidado ---------------- */
-    guest(code, name, cb) {
+    guest(code, name, cb, av) {
       this.role = "guest";
       this.myName = name;
       this.seat = null;
       this.token = null;
       this.code = String(code || "").trim().toUpperCase();
       if (this.code.length < 4) return cb(new Error("código inválido"));
+      if (this.client) { try { this.client.end(true); } catch (_) {} this.client = null; }
       ensureMqtt(err => {
-        if (err) return cb(new Error("sem internet: biblioteca de rede não carregou"));
+        if (err) { this.role = null; this.code = null; return cb(new Error("sem internet: biblioteca de rede não carregou")); }
         this.cid = randId();
         const cid = this.cid;
         const b = base(this.code);
@@ -276,7 +292,7 @@
           clientId: "ug" + randId(),
           will: { topic: b + "/presence/" + cid, payload: "", qos: 1, retain: true }
         }, 0, (err, client) => {
-          if (err) return finish(err);
+          if (err) { this.role = null; this.code = null; return finish(err); }
           this.client = client;
           armGlobalTimeout();
           const onReady = () => {
@@ -291,7 +307,7 @@
               b + "/chat"
             ], { qos: 1 }, () => {
               this.pub(b + "/presence/" + cid, "1", true);
-              this.pub(b + "/join", { n: cid, name: name }, false);
+              this.pub(b + "/join", { n: cid, name: name, av: String(av || "av-red") }, false);
               // meta retido chega em milissegundos; nada em 3s = código não existe
               setTimeout(() => {
                 if (!sawMeta && !settled) finish(new Error("sala não encontrada — confira o código"));
@@ -425,7 +441,8 @@
       const m0 = maskFn(0);
       this.pub(b + "/meta", { phase: m0.phase, n: m0.players.length }, true);
       for (const [cid, e] of this.seats) {
-        this.pub(b + "/state/" + cid, maskFn(e.seat), true);
+        const seat = this.seatLookup ? this.currentSeat(cid) : e.seat;
+        if (seat >= 0) this.pub(b + "/state/" + cid, maskFn(seat), true);
       }
     },
 
@@ -455,6 +472,8 @@
       this.code = null;
       this.seat = null;
       this.token = null;
+      this.cid = null;
+      this.myName = null;
       if (c) setTimeout(() => { try { c.end(true); } catch (_) {} }, 250);
     }
   };
